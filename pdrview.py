@@ -136,9 +136,12 @@ class Geometry:
         b = min(b, cw, ch)
         return Geometry(x0, y0, cw, ch, b, bool(self.flip), int(self.rot) % 4)
 
-    @property
-    def is_identity(self) -> bool:
-        return self.bin == 1 and not self.flip and self.rot == 0
+    def is_identity(self, h: int, w: int) -> bool:
+        """True if this geometry leaves an h x w array unchanged: the crop
+        covers the whole array and there is no rebin, flip, or rotation."""
+        g = self.resolved(h, w)
+        return (g.x0 == 0 and g.y0 == 0 and g.width == w and g.height == h
+                and g.bin == 1 and not g.flip and g.rot == 0)
 
     def output_shape(self) -> tuple[int, int]:
         """(height, width) of the result; requires a resolved Geometry."""
