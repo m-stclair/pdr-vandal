@@ -604,3 +604,169 @@ def test_tiff_tags_with_binary_values_elided(pdrview, tmp_path):
     assert _tree_find(tree, "Software")["value"] == "vandal tests"
     assert _tree_find(tree, "MakerNote")["value"] == "<1000 bytes>"
     assert not _tree_find(tree, "fn")          # no local path leaked
+
+
+# --- ASDF (pdr's primary ASDF mode) ---
+
+def _write_asdf(path):
+    asdf = pytest.importorskip("asdf")
+    import astropy.units as u
+    from astropy.table import Table
+    tree = {
+        "meta": {"telescope": "VANDAL", "exposure": 3.5 * u.s,
+                 "steps": [{"name": "flat"}, {"name": "dark"}]},
+        "sci": {"data": np.arange(12, dtype="f4").reshape(3, 4), "gain": 2.0},
+        "cube": np.arange(3 * 8 * 6, dtype="f4").reshape(3, 8, 6),
+        "frames": [np.ones((2, 2)), {"label": "second", "img": np.zeros((2, 3))}],
+        "index": np.ones((3, 3)),          # collides with Data.index
+        "mask": np.eye(5, dtype=bool),
+        "masked": np.ma.masked_array(
+            np.arange(16.0).reshape(4, 4), mask=np.eye(4, dtype=bool)
+        ),
+        "u16": np.arange(25, dtype=">u2").reshape(5, 5),
+        "vec": np.arange(10),
+        "ramp": np.zeros((2, 2, 4, 4)),
+        "cplx": np.ones((4, 4)) * (1 + 1j),
+        "tab": Table({"x": [1, 2, 3], "y": [4.0, 5.0, 6.0]}),
+        "single": np.arange(20, dtype="f4").reshape(1, 4, 5),  # (1, H, W)
+        "pc": np.eye(2),                      # stored inline, like a WCS matrix
+    }
+    af = asdf.AsdfFile(tree)
+    af.set_array_storage(af.tree["pc"], "inline")
+    af.write_to(path)
+    return str(path)
+
+
+def _asdf_info(pdrview, path):
+    import json
+    return json.loads(pdrview.get_product_info(path)["objects"])
+
+
+def test_asdf_lists_only_renderable_arrays(pdrview, tmp_path):
+    info = _asdf_info(pdrview, _write_asdf(tmp_path / "a.asdf"))
+    # no 1-D (vec), 4-D (ramp), complex, table or inline (pc) objects
+    assert sorted(info) == [
+        "cube", "frames/0", "frames/1/img", "index_", "mask", "masked", "sci/data",
+        "single", "u16",
+    ]
+    assert (info["single"]["bands"], info["single"]["height"], info["single"]["width"]) == (1, 4, 5)
+    assert (info["cube"]["bands"], info["cube"]["height"], info["cube"]["width"]) == (3, 8, 6)
+    assert (info["sci/data"]["bands"], info["sci/data"]["height"], info["sci/data"]["width"]) == (1, 3, 4)
+    assert (info["frames/1/img"]["height"], info["frames/1/img"]["width"]) == (2, 3)
+
+
+def test_asdf_scan_reads_no_array_data(pdrview, tmp_path, monkeypatch):
+    import pdr.loaders.asdf_handlers as handlers
+
+    def refuse(node):
+        raise AssertionError("array data loaded while scanning the product")
+
+    monkeypatch.setattr(handlers, "handle_asdf_object", refuse)
+    info = _asdf_info(pdrview, _write_asdf(tmp_path / "a.asdf"))
+    assert "cube" in info
+
+
+def test_asdf_object_metadata_is_its_parent_node(pdrview, tmp_path):
+    info = _asdf_info(pdrview, _write_asdf(tmp_path / "a.asdf"))
+    assert info["sci/data"]["json_meta"] == {"gain": 2.0}
+    # list parents: pdr drops the data object at frames[0], so frames[1]
+    # is the first item of its metadata list
+    assert info["frames/1/img"]["json_meta"] == {"label": "second"}
+    assert "meta" in info["cube"]["json_meta"]     # top level: whole tree
+
+
+@pytest.mark.parametrize("objname, expected", [
+    ("mask", np.eye(5, dtype=np.uint8)),
+    ("u16", np.arange(25, dtype=np.uint16).reshape(5, 5)),
+    ("cube", np.arange(48, dtype="f4").reshape(8, 6)),  # band 0
+    ("single", np.arange(20, dtype="f4").reshape(4, 5)),
+])
+def test_asdf_arrays_render(pdrview, tmp_path, objname, expected):
+    path = _write_asdf(tmp_path / "a.asdf")
+    result = pdrview.get_array_image(path, objname, 0)
+    assert result["ok"], result
+    pixels = np.asarray(result["pixels"]) * result["scale"] + result["offset"]
+    assert (result["height"], result["width"]) == expected.shape
+    assert_close(pixels.reshape(expected.shape), expected, tol=1e-4, label=objname)
+
+
+def test_asdf_masked_array_keeps_its_mask(pdrview, tmp_path):
+    path = _write_asdf(tmp_path / "a.asdf")
+    result = pdrview.get_array_image(path, "masked", None)
+    assert result["ok"], result
+    pixels = np.asarray(result["pixels"]).reshape(4, 4)
+    assert np.isnan(np.diag(pixels)).all()
+    valid = np.arange(16.0).reshape(4, 4)[~np.eye(4, dtype=bool)]
+    assert result["offset"] == valid.min()
+    assert_close(result["mean"] * result["scale"] + result["offset"], valid.mean(), tol=1e-9)
+
+
+def test_asdf_header_section(pdrview, tmp_path):
+    [section] = _sections(pdrview, _write_asdf(tmp_path / "a.asdf"))
+    assert section["kind"] == "ASDF" and section["error"] is None, section
+    assert section["title"] == "a.asdf"
+    tree = section["tree"]
+    exposure = _tree_find(tree, "exposure")
+    assert exposure["value"] == "3.5" and exposure["unit"] == "s"
+    steps = _tree_find(tree, "steps")
+    assert [c["key"] for c in steps["children"]] == ["[0]", "[1]"]
+    assert _tree_find(steps["children"][1], "name")["value"] == "dark"
+    # data objects appear where they are in the file, summarized
+    frames = _tree_find(tree, "frames")
+    assert [c["key"] for c in frames["children"]] == ["[0]", "[1]"]
+    assert frames["children"][0]["value"] == "array, float64 (2×2)"
+    assert _tree_find(frames["children"][1], "img")["value"] == "array, float64 (2×3)"
+    assert _tree_find(tree, "ramp")["value"] == "array, float64 (2×2×4×4)"
+    assert _tree_find(tree, "tab")["value"] == "table, 3 rows × 2 columns"
+    # inline arrays aren't viewable objects, but the pane still shows them
+    assert _tree_find(tree, "pc")["value"] == "array, float64 (2×2)"
+    raw = section["raw"]
+    assert raw.startswith("#ASDF ") and "telescope: VANDAL" in raw
+    assert "\xd3BLK" not in raw and not raw.rstrip().endswith("...")
+
+
+def test_asdf_raw_header_stops_at_first_block_without_end_marker(pdrview, tmp_path):
+    path = tmp_path / "noend.asdf"
+    path.write_bytes(b"#ASDF 1.0.0\n%YAML 1.1\n--- !core/asdf-1.1.0\nx: 1\n"
+                     + pdrview.ASDF_BLOCK_MAGIC + b"\x00\x30binary")
+    assert pdrview._asdf_raw(str(path)) == "#ASDF 1.0.0\n%YAML 1.1\n--- !core/asdf-1.1.0\nx: 1\n"
+
+
+@pytest.mark.parametrize("codec", ["zlib", "bzp2", "lz4"])
+def test_asdf_compressed_blocks(pdrview, tmp_path, codec):
+    asdf = pytest.importorskip("asdf")
+    if codec == "lz4":
+        pytest.importorskip("lz4")
+    expected = np.arange(64, dtype="f4").reshape(8, 8)
+    path = str(tmp_path / f"{codec}.asdf")
+    asdf.AsdfFile({"img": expected}).write_to(path, all_array_compression=codec)
+    assert list(_asdf_info(pdrview, path)) == ["img"]
+    result = pdrview.get_array_image(path, "img", None)
+    assert result["ok"], result
+    pixels = np.asarray(result["pixels"]) * result["scale"] + result["offset"]
+    assert_close(pixels.reshape(8, 8), expected, tol=1e-4, label=codec)
+
+
+def test_one_band_cube_renders_its_only_band(pdrview):
+    _, obj, _ = _objects(pdrview, 1, 3, 4)
+    cube = np.ma.masked_invalid(np.arange(12.0).reshape(1, 3, 4))
+    assert_equal(pdrview._arr_for_band(cube, 0, obj), cube[0])
+    assert_equal(pdrview._arr_for_band(cube[0], 0, obj), cube[0])
+
+
+def test_real_roman_mosaic(pdrview):
+    """A real Roman WFI coadd: lz4-compressed blocks, a (1, H, W) context
+    array, gwcs/Roman tags asdf can't convert, and an inline WCS matrix."""
+    path = REPO / "test_data" / "roman_coadd.asdf"
+    if not path.exists():
+        pytest.skip(f"{path.name} not present (test_data/ is not in git)")
+    pytest.importorskip("lz4")
+    info = _asdf_info(pdrview, str(path))
+    assert list(info) == [
+        "roman/data", "roman/context", "roman/err", "roman/weight",
+        "roman/var_poisson", "roman/var_rnoise",
+    ]
+    for objname in ("roman/data", "roman/context"):
+        result = pdrview.get_array_image(str(path), objname, None)
+        assert result["ok"], result
+        assert (result["width"], result["height"], result["channels"]) == (5000, 5000, 1)

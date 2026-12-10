@@ -1,4 +1,4 @@
-// Viewer for a product's labels and headers (PDS4, PDS3, VICAR, FITS, TIFF
+// Viewer for a product's labels and headers (PDS4, PDS3, VICAR, FITS, ASDF, TIFF
 // tags, ...; see pdrview.label_sections), one section each: parsed fields as
 // a collapsible tree, or the raw text, with a text search over either.
 // Rendering is lazy and skipped while the panel is collapsed.

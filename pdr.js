@@ -1,5 +1,5 @@
 import { loadPyodide } from "https://cdn.jsdelivr.net/pyodide/v0.29.3/full/pyodide.mjs";
-// pinned pdr[pillow,fits] and its dependencies; regenerate with
+// pinned pdr[pillow,fits,asdf] and its dependencies; regenerate with
 // tools/pin_pdr_wheels.py (which reads the Pyodide version above)
 import { PDR_PACKAGES } from "./pdr-packages.js";
 
@@ -14,7 +14,13 @@ const pyodideLoadOpts = {
     // Loading the packages here, rather than with micropip afterwards,
     // downloads them alongside the interpreter and skips micropip's PyPI
     // lookups: ~1-2 s faster on a first open.
-    packages: PDR_PACKAGES,
+    // Vendored wheels are listed by path relative to the site; make them
+    // absolute so Pyodide fetches them from here, not from its CDN.
+    packages: PDR_PACKAGES.map((p) => (
+        p.endsWith(".whl") && !p.includes("://")
+            ? new URL(p, import.meta.url).href
+            : p
+    )),
 }
 
 export function getPyodide() {
@@ -55,8 +61,9 @@ export async function installPDR(pdrviewSource = fetchPdrview()) {
     console.log("prepping local python...");
     await pyodide.runPythonAsync(await pdrviewSource);
     // pdrview imports these lazily; importing them now, during init (which
-    // may be a preload), takes ~0.4 s off the first FITS or desktop image
-    pyodide.runPython("from astropy.io import fits\nfrom PIL import Image");
+    // may be a preload), takes ~0.4 s off the first FITS, ASDF or desktop
+    // image
+    pyodide.runPython("from astropy.io import fits\nfrom PIL import Image\nimport asdf");
 }
 
 let pdrInitPromise = null;

@@ -7,7 +7,7 @@ first file open. The cost is that pdr no longer updates itself, so this
 script is what brings in a new pdr. A weekly GitHub Action
 (.github/workflows/pin-pdr.yml) runs it and opens a PR when the pins change.
 
-It resolves pdr[pillow,fits] the way micropip would:
+It resolves pdr[pillow,fits,asdf] the way micropip would:
 - a requirement Pyodide's distribution provides is listed by name, and
   Pyodide loads its dependencies from its own lockfile;
 - anything else is pinned to the newest pure-Python (py3-none-any) wheel on
@@ -16,18 +16,25 @@ It resolves pdr[pillow,fits] the way micropip would:
 A requirement neither can satisfy (e.g. a compiled package Pyodide doesn't
 ship) is an error, so a new pdr dependency can't go missing silently.
 
-Usage:  python tools/pin_pdr_wheels.py [--pdr VERSION]
+The resolver is greedy and never backtracks, so a newest release that needs
+something Pyodide can't provide is an error; CONSTRAINTS holds such packages
+back. While PDR_WHEEL is set, pdr itself comes from that vendored wheel (an
+unreleased pdr) rather than PyPI; its dependencies still resolve as above.
+
+Usage:  python tools/pin_pdr_wheels.py [--pdr VERSION | --pdr-wheel PATH]
         python tools/pin_pdr_wheels.py --requirements
 The first form needs network access; both need the `packaging` library.
 --requirements prints the current PyPI pins as pip requirements (e.g.
-`pdr[fits,pillow]==1.4.4`), so CI can test pdrview.py against the pdr the site loads.
+`pdr[asdf,fits,pillow]==1.4.4`), so CI can test pdrview.py against the pdr the site loads.
 """
 
 import argparse
+import email.parser
 import json
 import re
 import sys
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from packaging.markers import default_environment
@@ -39,13 +46,24 @@ from packaging.version import InvalidVersion, Version
 ROOT = Path(__file__).resolve().parent.parent
 PDR_JS = ROOT / "pdr.js"
 OUTPUT = ROOT / "pdr-packages.js"
-ROOT_REQUIREMENT = "pdr[pillow,fits]"
+ROOT_REQUIREMENT = "pdr[pillow,fits,asdf]"
+# pdr's asdf_support branch, built with `pip wheel --no-deps -w wheels <pdr
+# checkout>`: ASDF support isn't on PyPI yet. Relative to the repo root (and
+# so to the site). Set to None to go back to pdr from PyPI once released.
+PDR_WHEEL = "wheels/pdr-1.4.0-py3-none-any.whl"
+# Upper bounds for packages whose newest release Pyodide can't load.
+CONSTRAINTS = {
+    # asdf 5.4+ needs typing-extensions>=4.16; Pyodide 0.29.3 ships 4.15.0
+    "asdf": "<5.4",
+}
 PYODIDE_URL_RE = re.compile(
     r"https://cdn\.jsdelivr\.net/pyodide/v([^/]+)/full/pyodide\.mjs"
 )
-PURE_WHEEL_RE = re.compile(r"-py[0-9.]*3[0-9.]*-none-any\.whl$")
-# a pinned wheel URL in pdr-packages.js: .../<name>-<version>-<tags>.whl"
-PINNED_WHEEL_RE = re.compile(r'/([^/-]+)-([^/-]+)-[^/]+\.whl"')
+# a pure-Python wheel for Python 3: py3, py2.py3, py310, ... + none-any
+PURE_WHEEL_RE = re.compile(r"-(?:py\d*\.)*py3\d*(?:\.py\d+)*-none-any\.whl$")
+# a pinned wheel in pdr-packages.js, as a URL or a path relative to the
+# site: "...<name>-<version>-<tags>.whl"
+PINNED_WHEEL_RE = re.compile(r'"(?:[^"]*/)?([^/"-]+)-([^/"-]+)-[^/"]+\.whl"')
 
 
 def get_json(url):
@@ -102,8 +120,11 @@ def supports_python(requires_python, python_version):
 
 def newest_pure_wheel(name, specifier, python_version):
     """(version, url, requires_dist) of the newest release of `name` that
-    satisfies `specifier` and has a non-yanked pure-Python wheel whose
-    Requires-Python admits `python_version` (Pyodide's bundled Python)."""
+    satisfies `specifier` (and CONSTRAINTS) and has a non-yanked pure-Python
+    wheel whose Requires-Python admits `python_version` (Pyodide's bundled
+    Python)."""
+    if name in CONSTRAINTS:
+        specifier = specifier & SpecifierSet(CONSTRAINTS[name])
     index = get_json(f"https://pypi.org/pypi/{name}/json")
     candidates = []
     for version_string, files in index["releases"].items():
@@ -132,7 +153,19 @@ def newest_pure_wheel(name, specifier, python_version):
     return version, url, release["info"].get("requires_dist") or []
 
 
-def resolve(pdr_version=None):
+def wheel_metadata(path):
+    """(name, version, requires_dist) from a local wheel's METADATA."""
+    with zipfile.ZipFile(ROOT / path) as wheel:
+        [metadata] = [
+            n for n in wheel.namelist()
+            if n.count("/") == 1 and n.endswith(".dist-info/METADATA")
+        ]
+        message = email.parser.Parser().parsestr(wheel.read(metadata).decode())
+    return (canonicalize_name(message["Name"]), Version(message["Version"]),
+            message.get_all("Requires-Dist") or [])
+
+
+def resolve(pdr_version=None, pdr_wheel=PDR_WHEEL):
     pyver = pyodide_version()
     lock = get_json(f"https://cdn.jsdelivr.net/pyodide/v{pyver}/full/pyodide-lock.json")
     in_pyodide = {canonicalize_name(k): v for k, v in lock["packages"].items()}
@@ -159,9 +192,15 @@ def resolve(pdr_version=None):
             if from_pypi[name][0] not in requirement.specifier:
                 sys.exit(f"pinned {name} {from_pypi[name][0]} conflicts with {where}")
             continue
-        version, url, requires = newest_pure_wheel(
-            name, requirement.specifier, python_version
-        )
+        if pdr_wheel and name == canonicalize_name(root.name):
+            wheel_name, version, requires = wheel_metadata(pdr_wheel)
+            if wheel_name != name:
+                sys.exit(f"{pdr_wheel} is {wheel_name}, not {name}")
+            url = pdr_wheel
+        else:
+            version, url, requires = newest_pure_wheel(
+                name, requirement.specifier, python_version
+            )
         from_pypi[name] = (version, url)
         for spec in requires:
             dependency = Requirement(spec)
@@ -171,13 +210,27 @@ def resolve(pdr_version=None):
 
 
 def render(pyver, from_pyodide, from_pypi):
-    pins = ", ".join(f"{name} {version}" for name, (version, _) in sorted(from_pypi.items()))
+    pins = ", ".join(
+        f"{name} {version}" for name, (version, url) in sorted(from_pypi.items())
+        if "://" in url
+    )
+    vendored = [
+        f"{name} {version} ({url})" for name, (version, url) in sorted(from_pypi.items())
+        if "://" not in url
+    ]
     lines = [
         "// Generated by tools/pin_pdr_wheels.py; do not edit by hand.",
         f"// The packages pdr.js loads for {ROOT_REQUIREMENT} on Pyodide {pyver}.",
         f"// Pinned from PyPI: {pins}.",
+    ]
+    if vendored:
+        lines.append(f"// Vendored in this repo: {', '.join(vendored)}.")
+    if CONSTRAINTS:
+        held = ", ".join(f"{name}{spec}" for name, spec in sorted(CONSTRAINTS.items()))
+        lines.append(f"// Held back for Pyodide: {held}.")
+    lines += [
         "// Names are from Pyodide's distribution, which loads their dependencies;",
-        "// URLs are pure-Python wheels it doesn't ship.",
+        "// URLs and paths are pure-Python wheels it doesn't ship.",
         "export const PDR_PACKAGES = [",
     ]
     lines += [f'    "{name}",' for name in sorted(from_pyodide)]
@@ -192,11 +245,17 @@ def pinned_requirements():
         sys.exit(f"{OUTPUT} does not exist; run this script without --requirements")
     root = Requirement(ROOT_REQUIREMENT)
     requirements = []
-    for name, version in PINNED_WHEEL_RE.findall(OUTPUT.read_text()):
-        name = canonicalize_name(name)
-        # pdr with the extras the site loads, e.g. pdr[fits,pillow]==1.4.4
+    text = OUTPUT.read_text()
+    for match in PINNED_WHEEL_RE.finditer(text):
+        name, version = canonicalize_name(match.group(1)), match.group(2)
+        # pdr with the extras the site loads, e.g. pdr[asdf,fits,pillow]==1.4.4
         extras = f"[{','.join(sorted(root.extras))}]" if name == root.name else ""
-        requirements.append(f"{name}{extras}=={version}")
+        target = match.group(0).strip('"')
+        if "://" in target:
+            requirements.append(f"{name}{extras}=={version}")
+        else:
+            # a vendored wheel: install that file
+            requirements.append(f"{name}{extras} @ {(ROOT / target).as_uri()}")
     return requirements
 
 
@@ -204,13 +263,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--pdr", metavar="VERSION",
                         help="pin this pdr version instead of the newest")
+    parser.add_argument("--pdr-wheel", metavar="PATH", default=PDR_WHEEL,
+                        help="pin pdr from this wheel (relative to the repo "
+                             f"root) instead of PyPI; default {PDR_WHEEL}")
     parser.add_argument("--requirements", action="store_true",
                         help="print the current pins as pip requirements and exit")
     args = parser.parse_args()
     if args.requirements:
         print("\n".join(pinned_requirements()))
         return
-    text = render(*resolve(args.pdr))
+    if args.pdr:
+        args.pdr_wheel = None
+    text = render(*resolve(args.pdr, args.pdr_wheel))
     old = OUTPUT.read_text() if OUTPUT.exists() else None
     if text == old:
         print(f"{OUTPUT.name} is up to date")
