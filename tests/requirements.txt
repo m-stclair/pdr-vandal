@@ -2,5 +2,5 @@
 pytest>=8
 playwright>=1.40
 numpy>=1.26,<2.5  # marslab 0.9.28's DCS needs real-valued np.linalg.eig (2.5+ returns complex)
-pdr[pillow,fits]>=1.4  # imported by pdrview.py; extras provide Pillow (TIFF tests) and Astropy (FITS tests)
+pdr[pillow,fits,asdf]>=1.4  # imported by pdrview.py; extras provide Pillow (TIFF tests), Astropy (FITS tests) and asdf (ASDF tests). Until pdr releases ASDF support, install wheels/pdr-*.whl (or: python tools/pin_pdr_wheels.py --requirements)
 multidict     # imported by pdrview.py

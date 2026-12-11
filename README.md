@@ -1,4 +1,6 @@
-# vandal
+# pdr-scope
+
+(formerly pdr-vandal; `vandal` is the visual effect chain tool within it.)
 
 `vandal` provides an visual effect chain GUI for image enhancement and
 defacement, optionally including animation via sidechained LFOs. It is very 

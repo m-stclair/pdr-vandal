@@ -344,3 +344,22 @@ def test_raw_search_marks_decoded_text_and_keeps_display(app):
     assert marks == ["<"] * before.count("<") and after == before
     before, after, marks = _raw_search(app, "&")
     assert marks == ["&"] and after == before
+
+
+def test_asdf_section_badge_and_units(app):
+    app.js(SET, {"sections": [
+        {"kind": "ASDF", "title": "a.asdf", "error": None,
+         "tree": {"key": "a.asdf", "children": [
+             {"key": "meta", "children": [
+                 {"key": "exposure", "value": "3.5", "unit": "s"},
+             ]},
+             {"key": "frames", "children": [
+                 {"key": "[0]", "value": "array, float64 (2×2)"},
+             ]},
+         ]},
+         "raw": "#ASDF 1.0.0\nmeta:\n  exposure: 3.5\n"},
+    ]})
+    assert app.js("return document.getElementById('metaKind').innerText") == "ASDF"
+    app.js("document.querySelectorAll('#metaBody details').forEach(d => d.open = true); return null;")
+    text = _text(app)
+    assert "3.5 s" in text and "array, float64 (2×2)" in text

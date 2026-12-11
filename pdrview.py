@@ -310,6 +310,73 @@ def _just_load_and_check_array_shape(
     return {'bands': bands, 'width': width, 'height': height}, True
 
 
+def _asdf_is_inline(node) -> bool:
+    """
+    Is this an NDArrayType stored inline in the YAML (not in a binary block
+    or an external file)? Writers only inline small metadata arrays (WCS
+    matrices and the like); asdf never does it unasked. Uses asdf's private
+    `_source`: an int block index, a str file name, or the inline data.
+    """
+    from asdf.tags.core import NDArrayType
+
+    return isinstance(node, NDArrayType) and isinstance(
+        getattr(node, "_source", None), (list, tuple)
+    )
+
+
+def _asdf_array_dims(node) -> dict | None:
+    """
+    {bands, width, height} for a renderable ASDF data object (a lazy
+    NDArrayType or in-memory ndarray), read from its shape and dtype without
+    loading it; None for tables, arrays that aren't 2-D or 3-D, dtypes we
+    can't display (complex, structured, strings, objects), and arrays stored
+    inline in the YAML (metadata, which the metadata pane shows).
+    """
+    if _asdf_is_inline(node):
+        return None
+    shape, dtype = getattr(node, "shape", None), getattr(node, "dtype", None)
+    if shape is None or dtype is None or not hasattr(dtype, "kind"):
+        return None
+    if dtype.kind not in "biuf" or dtype.fields is not None:
+        return None
+    if len(shape) == 3:
+        return {'bands': shape[0], 'height': shape[1], 'width': shape[2]}
+    if len(shape) == 2:
+        return {'bands': 1, 'height': shape[0], 'width': shape[1]}
+    return None
+
+
+def _asdf_parent_meta(data: pdr.Data, objname: str) -> dict:
+    """
+    The metadata next to an ASDF data object: the subtree of the object's
+    parent node (e.g. the rest of `sci` for `sci/data`), much like a FITS
+    HDU's header. Top-level objects get the whole tree.
+    """
+    from pdr.loaders.asdf_handlers import ASDF_OBJECT_SEPARATOR
+
+    node, path = data.metadata, ()
+    objects = data._asdf_objects or {}
+    for part in objname.split(ASDF_OBJECT_SEPARATOR)[:-1]:
+        if isinstance(node, list) and part.isdigit():
+            # pdr drops data objects from lists: skip their slots
+            index = int(part) - sum(
+                1 for name in objects
+                if (p := name.split(ASDF_OBJECT_SEPARATOR))[:-1] == list(path)
+                and p[-1].isdigit() and int(p[-1]) < int(part)
+            )
+            if not 0 <= index < len(node):
+                return dict(data.metadata)
+            node = node[index]
+        elif hasattr(node, "get") and node.get(part) is not None:
+            node = node[part]
+        else:
+            return dict(data.metadata)
+        path = (*path, part)
+    if isinstance(node, list):
+        return {str(i): v for i, v in enumerate(node)}
+    return dict(node) if hasattr(node, "items") else dict(data.metadata)
+
+
 def init_array_object(data: pdr.Data, objname: str) -> ArrayObject | None:
     """
     Try to determine whether `objname` names a renderable array in this product,
@@ -319,6 +386,7 @@ def init_array_object(data: pdr.Data, objname: str) -> ArrayObject | None:
     supports several product standards:
       - PDS4
       - FITS
+      - ASDF
       - PDS3
       - desktop image formats known to PDR
       - generic ndarray fallback
@@ -367,6 +435,13 @@ def init_array_object(data: pdr.Data, objname: str) -> ArrayObject | None:
                 return None
             dims['width'] = dimensions[0]
             dims['height'] = dimensions[1]
+    elif data.standard == 'ASDF':
+        # pdr keeps lazy array nodes for primary ASDF files; their shape and
+        # dtype are in the tree, so this doesn't load any array data.
+        dims = _asdf_array_dims(data._asdf_objects[objname])
+        if dims is None:
+            return None
+        block = _asdf_parent_meta(data, objname)
     elif data.standard == 'PDS3':
         # PDS3 requires a little more loader gymnastics because object pointers
         # can refer to several different backing representations.
@@ -517,6 +592,10 @@ def prep_masked_array(data: pdr.Data, objname: str) -> np.ma.MaskedArray:
     data.load(objname, reload=True)
     arr = data.get_scaled(objname)
     delattr(data, objname)
+    if arr.dtype == bool:
+        # e.g. ASDF masks; the min/max normalization can't subtract bools
+        arr = arr.astype(np.uint8)
+    # keeps any mask the array already has
     arr = np.ma.masked_invalid(arr)
     return arr
 
@@ -815,12 +894,15 @@ def _arr_for_band(
     Slice the source masked array down to the requested view:
 
       - RGB request -> first 3 bands
-      - single-band object -> the array itself
+      - single-band object -> its only band
       - explicit band index -> that band from a band-sequential cube
     """
     if not isinstance(band, int):
         return masked[:3]
-    return masked if obj.info.bands == 1 else masked[band]
+    if obj.info.bands == 1:
+        # (1, H, W) cubes (e.g. Roman `context`, FITS with NAXIS3 = 1)
+        return masked[0] if masked.ndim == 3 else masked
+    return masked[band]
 
 
 def _rescale_and_cache(
@@ -1105,6 +1187,10 @@ ELIDE_BYTES_OVER = 256
 # Refuse VICAR label sizes beyond this; a corrupt LBLSIZE shouldn't make us
 # read the whole file.
 VICAR_MAX_LABEL_BYTES = 8 * 1024 * 1024
+# Show at most this much of an ASDF file's YAML header as raw text.
+ASDF_MAX_HEADER_BYTES = 8 * 1024 * 1024
+# Magic bytes that start each binary block in an ASDF file.
+ASDF_BLOCK_MAGIC = b"\xd3BLK"
 
 
 def _section(kind, title, tree=None, raw=None, error=None) -> dict:
@@ -1194,6 +1280,113 @@ def _fits_file_section(path: str, title: str) -> dict:
 
     with fits.open(path, lazy_load_hdus=True, ignore_missing_simple=True) as hdulist:
         return fits_section(hdulist, title)
+
+
+# --- ASDF ---
+
+def _asdf_raw(path: str) -> str:
+    """
+    The YAML header of an ASDF file: everything before the YAML document end
+    marker or the first binary block, whichever comes first.
+    """
+    with open(path, "rb") as f:
+        head = f.read(ASDF_MAX_HEADER_BYTES)
+    marker, block = head.find(b"\n...\n"), head.find(ASDF_BLOCK_MAGIC)
+    # cut after the newline before the end marker, or right before the block
+    ends = [i for i in (marker + 1 if marker >= 0 else -1, block) if i >= 0]
+    if ends:
+        head = head[:min(ends)]
+    text = _clean_raw(head.decode("utf-8", errors="replace"))
+    if not ends and len(head) == ASDF_MAX_HEADER_BYTES:
+        text += f"(header truncated at {ASDF_MAX_HEADER_BYTES} bytes)\n"
+    return text
+
+
+def _asdf_object_summary(node) -> str:
+    """Short description of an ASDF data object for the metadata tree."""
+    try:
+        from astropy.table import Table
+
+        if isinstance(node, Table):
+            return f"table, {len(node)} rows × {len(node.columns)} columns"
+    except ImportError:
+        pass
+    shape = getattr(node, "shape", None)
+    dtype = getattr(node, "dtype", None)
+    shape_text = "×".join(str(n) for n in shape) if shape is not None else "?"
+    return f"array, {dtype} ({shape_text})"
+
+
+def _asdf_leaf(key: str, value) -> dict:
+    # scalar astropy Quantities: value and unit, like PDS4's unit attribute
+    unit = getattr(value, "unit", None)
+    if unit is not None and hasattr(value, "value") and np.ndim(value.value) == 0:
+        node = {"key": key, "value": _scalar_text(value.value)}
+        if str(unit):
+            node["unit"] = str(unit)
+        return node
+    return {"key": key, "value": _scalar_text(value)}
+
+
+def asdf_to_tree(key: str, node, objects: dict, path: tuple = ()) -> dict:
+    """
+    Convert pdr's ASDF metadata (nested dicts and lists with the data
+    objects taken out) into pane tree nodes. List items are keyed [i]. The
+    data objects in `objects` (pdr's {"a/b": node}) are put back at their
+    paths as short summaries, so the tree shows everything in the file.
+    """
+    from pdr.loaders.asdf_handlers import ASDF_OBJECT_SEPARATOR
+
+    is_list = isinstance(node, (list, tuple))
+    items = list(enumerate(node)) if is_list else list(node.items())
+    # data objects that are direct children of this node, by child key
+    here = {}
+    for name, obj in objects.items():
+        parts = name.split(ASDF_OBJECT_SEPARATOR)
+        if tuple(parts[:-1]) == path:
+            here[parts[-1]] = obj
+    children = []
+    if is_list:
+        # pdr drops data objects from lists, so later items' indices shift;
+        # recover each item's original index by skipping the objects' slots
+        index = 0
+        for _, value in items:
+            while str(index) in here:
+                children.append(_asdf_object_leaf(f"[{index}]", here.pop(str(index))))
+                index += 1
+            children.append(_asdf_child(str(index), f"[{index}]", value, objects, path))
+            index += 1
+        for k in sorted(here, key=int):
+            children.append(_asdf_object_leaf(f"[{k}]", here[k]))
+    else:
+        for k, value in items:
+            children.append(_asdf_child(str(k), str(k), value, objects, path))
+        for k, obj in here.items():
+            children.append(_asdf_object_leaf(k, obj))
+    return {"key": key, "children": children}
+
+
+def _asdf_object_leaf(key: str, obj) -> dict:
+    return {"key": key, "value": _asdf_object_summary(obj)}
+
+
+def _asdf_child(k: str, shown: str, value, objects: dict, path: tuple) -> dict:
+    if isinstance(value, (list, tuple)) or (hasattr(value, "items") and callable(value.items)):
+        return asdf_to_tree(shown, value, objects, (*path, k))
+    return _asdf_leaf(shown, value)
+
+
+def asdf_section(data) -> dict:
+    """The tree and YAML header of a primary ASDF file as one section."""
+    title = os.path.basename(data.filename)
+    raw = None
+    try:
+        raw = _asdf_raw(data.filename)
+        objects = getattr(data, "_asdf_objects", None) or {}
+        tree = asdf_to_tree(title, data.metadata, objects)
+        return _section("ASDF", title, tree, raw)
+    except Exception as e:
+        return _section("ASDF", title, raw=raw, error=_error_text(e))
 
 
 # --- VICAR ---
@@ -1435,6 +1628,8 @@ def label_sections(data) -> list[dict]:
             sections.append(fits_section(data._hdulist, os.path.basename(data.filename)))
         except Exception as e:
             sections.append(_section("FITS", os.path.basename(data.filename), error=_error_text(e)))
+    elif standard == "ASDF":
+        sections.append(asdf_section(data))
     else:
         # desktop image formats (TIFF, JPEG, PNG, ...): pdr's PIL metadata
         name = os.path.basename(data.filename)
