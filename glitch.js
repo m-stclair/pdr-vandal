@@ -895,7 +895,7 @@ async function exportImage(fullImage = false, format = "png8") {
         if (isTiff) {
             const src = appRenderer.source;
             const description = JSON.stringify({
-                software: "pdr-vandal",
+                software: "pdr-scope",
                 source_scale: src?.scale ?? null,
                 source_offset: src?.offset ?? null,
                 note: "Values are the displayed (stretched, effect-processed) image, not raw data.",

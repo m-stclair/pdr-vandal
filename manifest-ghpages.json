@@ -1,6 +1,6 @@
 {
-  "name": "pdr-vandal",
-  "short_name": "pdr-vandal",
+  "name": "pdr-scope",
+  "short_name": "pdr-scope",
   "start_url": "/pdr",
   "display": "standalone",
   "background_color": "#000000",
