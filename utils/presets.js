@@ -3,7 +3,7 @@
 import {assertHas} from "./helpers.js";
 import {builtInPresets} from "../presets/app.js";
 
-const STORAGE_PREFIX = 'pdr-scope';
+const STORAGE_PREFIX = 'pdr-vandal';
 
 function lsKey(...parts) {
     return [STORAGE_PREFIX, ...parts].join(':');
