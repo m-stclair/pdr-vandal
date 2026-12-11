@@ -56,6 +56,10 @@ CONSTRAINTS = {
     # asdf 5.4+ needs typing-extensions>=4.16; Pyodide 0.29.3 ships 4.15.0
     "asdf": "<5.4",
 }
+# Pyodide packages to load that no pdr requirement pulls in. pdr.pds4_tools
+# (used for PDS4 XML labels) does a top-level `import ssl`, and Pyodide
+# ships ssl as a separate package.
+EXTRA_PYODIDE_PACKAGES = ["ssl"]
 PYODIDE_URL_RE = re.compile(
     r"https://cdn\.jsdelivr\.net/pyodide/v([^/]+)/full/pyodide\.mjs"
 )
@@ -233,7 +237,7 @@ def render(pyver, from_pyodide, from_pypi):
         "// URLs and paths are pure-Python wheels it doesn't ship.",
         "export const PDR_PACKAGES = [",
     ]
-    lines += [f'    "{name}",' for name in sorted(from_pyodide)]
+    lines += [f'    "{name}",' for name in sorted({*from_pyodide, *EXTRA_PYODIDE_PACKAGES})]
     lines += [f'    "{url}",' for _, (_, url) in sorted(from_pypi.items())]
     lines.append("];")
     return "\n".join(lines) + "\n"
